@@ -7,14 +7,16 @@ graph at v8 or v9 (release 0.11.x) or at v13 is converted in place by that offli
 format, and every cluster-managed graph below v14, is refused and takes the
 [export/import rebuild](#rebuild) with the binary that wrote the graph.
 
-For an upgrade from 0.15.0, check your graph format, access policies and
-maintenance scripts against the [0.16.0 upgrade actions](../../releases/v0.16.0-overview.md#upgrade-actions).
-Start with the [0.13 → 0.14 checklist](upgrade-0.14.md) for fleet,
-CLI configuration, HTTP/MCP, and client compatibility changes.
+When upgrading to 0.17.1, upgrade the CLI and server together. Check your [S3 root](#s3-roots-that-name-two-keys).
+Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
+
+- From 0.16.x, also check your graph format and MCP integrations against the [0.17.0 upgrade actions](../../releases/v0.17.0.md#upgrade-actions).
+- From 0.15.0, also check access policies and maintenance scripts against the [0.16.0 upgrade actions](../../releases/v0.16.0-overview.md#upgrade-actions).
+- From 0.13, start with the [0.13 → 0.14 checklist](upgrade-0.14.md) for fleet, CLI configuration, HTTP/MCP, and client compatibility changes.
 
 ## Storage upgrade
 
-`omnigraph upgrade` converts a standalone v8, v9 or v13 graph to v18 in place, and stamps a v14 to v17 graph to v18 in place by the route `stamp-v14-to-v18`: one metadata-only commit per live branch still below v18, main first, then the branch ref files removed, and nothing else (no pending marker, nothing under `__history/legacy/`, no table row rewritten); stop every reader and writer and take the backup as for any upgrade, and a run that stops part-way is finished by running it again. From v18 a branch exists as an entry of `main`'s catalog, which `main`'s commit records for every branch the graph holds (`work.rows_written`), and the ref files under `_refs/branches/` are gone once the run completes (`work.refs_unlinked`); see [branching](../branching/index.md).
+`omnigraph upgrade` converts a standalone v8, v9 or v13 graph to v18 in place, and stamps a v14 to v17 graph to v18 in place by the route `stamp-v14-to-v18`: one metadata-only commit per live branch still below v18, main first, then the branch ref files removed, and nothing else (no pending marker, nothing under `__history/legacy/`, no table row rewritten); stop every reader and writer and take the backup as for any upgrade, and a run that stops part-way is finished by running it again. From v18 a branch exists as an entry of `main`'s catalog, which `main`'s commit records for every branch the graph holds, with one retired row for each retired ref (a deleted branch whose commits are kept, or a 0.11.x schema-apply lock that a finished apply or the upgrade retired), so `work.rows_written` counts both and can be larger than the branch count, and the ref files under `_refs/branches/` are gone once the run completes (`work.refs_unlinked`); see [branching](../branching/index.md).
 Branches, commit ids, commit history and table data are kept; no table row is
 rewritten. Only main builds from 2026-10-01 to 2026-10-04 wrote v13.
 
@@ -67,7 +69,8 @@ anything under `__history/`.
 | `recovery_required` | the graph is pending or holds leftover recovery files; follow `recovery.action` | 1 |
 
 The report's `work` object counts what the run read and writes: `live_refs`,
-`retired_refs` (deleted branches whose commits are kept), `orphan_writers`,
+`retired_refs` (deleted branches whose commits are kept, and 0.11.x
+schema-apply locks that a finished apply or the upgrade retired), `orphan_writers`,
 `legacy_commits`, `bookkeeping_versions`, `absent_parents`, `data_files`,
 `id_shards`, `writer_shards`, `schema_contents`, `census_reads`,
 `census_cells`, `legacy_bytes` and `table_opens` (the tables of a v8 or v9
@@ -187,6 +190,13 @@ to bypass the refusal.
 For the historical v0.10-to-v0.9 rollback, including `external_blobs` state,
 follow the [tagged rollback procedure](https://github.com/ModernRelay/omnigraph/blob/v0.10.0/docs/user/operations/upgrade.md#cluster-state-and-rollback)
 with those binaries. It is not a downgrade path from v0.14.
+
+## S3 roots that name two keys
+
+If the refusal names two keys for an `s3://` root, an earlier release split the root’s objects between them.
+Export each graph with that release and [rebuild](#rebuild) it under a plain prefix.
+If the refusal names another spelling, finish any outstanding deployment with the earlier release, then use that spelling.
+If it gives no replacement, choose a plain prefix.
 
 ## What an export/import rebuild preserves
 

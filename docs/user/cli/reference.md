@@ -23,10 +23,10 @@ Machine results remain on stdout.
 A registered direct target declares `scope: graph` or `scope: root`; a root or
 server requires `--graph` or its own `default_graph` for graph operations. No
 request discovers a graph to select automatically. Inline addresses are local paths or `file://` URIs, plus
-[S3 cluster roots](../operations/s3-cluster-roots.md) for deployment, recovery and maintenance commands. Register remote
-endpoints; other cloud-direct and catalogue targets are unsupported. Use `./name` for a
+an `s3://` address in two cases: a [cluster root](../operations/s3-cluster-roots.md) for the deployment, recovery and maintenance commands, and a [graph](../operations/s3-cluster-roots.md#inline-s3-graphs) for the direct reads and for `init`, `schema apply` and `load`.
+Register remote endpoints; every other cloud-direct address, `az://` included, and catalogue targets are unsupported. Use `./name` for a
 relative filesystem address; a bare name selects a registered target.
-`init --schema graph.pg` takes the graph URI positionally (`./graph.omni`) or with `--target`.
+`init --schema graph.pg` takes the graph URI positionally (`./graph.omni`) or with `--target`, and refuses both together.
 
 `--base URI` opens a direct graph target as a graph shallow clone of the graph
 at `URI`: a read falls through to the base where the target has no object of its
@@ -36,10 +36,9 @@ standard `AWS_*` environment, and the clone's `s3://` prefix is named inline as
 the target, the one inline `s3://` graph the CLI admits); a target that contains
 its base, or lies inside it, is refused, also when the two `s3://` bucket names
 address one bucket or the target's bucket holds a copy of the base under the
-base's key. An `s3://` target or base is refused as well when its path holds an
-empty inner segment, a percent escape or a character a URL writes as one, the
-caret aside (`%41`, a space, a non-ASCII letter), since such a path does not
-name one object key. The option applies to `query`, `mutate`, `load`, `branch`,
+base's key. An `s3://` target or base must name one object key in one
+spelling, as every `s3://` root must ([storage](../clusters/config.md#storage)).
+The option applies to `query`, `mutate`, `load`, `branch`,
 `commit`, `changes`, `diff`, `snapshot`, `export`, `blob` and `schema show`;
 maintenance and schema changes keep the one root they are given. A fresh target
 directory or prefix is a new clone; the same target again shows the clone's own
@@ -102,6 +101,7 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `alias` | Invoke a personal stored-query alias bound to one target | served |
 | `organization list` | List the organizations you are an active member of, marking the profile's ([your organizations](managed-team.md#find-your-organizations)) | profile |
 | `organization members/invitations` | List members, set service roles, offboard and manage invitations; see [team access](managed-team.md) | profile |
+| `organization m2m-applications list/create/secret rotate/delete` | List, create and delete M2M applications; deliver and rotate their client secrets only to a file ([M2M applications](managed-m2m-applications.md)) | profile |
 | `skill export/show` | Export the agent skill built into this binary, or print one of its files ([matching skill](index.md#give-an-agent-the-matching-skill)) | local |
 | `version` | Print the package version, HTTP contract and storage formats; `--json` includes `version`, `http_contract`, `protocols` (`studio: 1`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
 
