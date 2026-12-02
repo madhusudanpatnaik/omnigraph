@@ -3092,3 +3092,60 @@ async fn nearest_stays_exact_over_a_quantized_index_issue_1297() {
     }
     assert!(result.ranking().unwrap().exhaustive);
 }
+
+#[tokio::test]
+async fn default_ann_nprobes_is_approximate_on_multi_partition_table_issue_485() {
+    const SCHEMA: &str = "node Doc {\n    slug: String @key\n    embedding: Vector(4) @index\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap(),
+    );
+
+    // 900 distinct vectors -> isqrt(900) = 30 IVF partitions (> default ann_nprobes = 20).
+    let mut data = String::new();
+    for i in 0..900 {
+        let x = (i as f32) * 0.5;
+        let y = ((i % 17) as f32) * 0.25;
+        data.push_str(&format!(
+            r#"{{"type":"Doc","data":{{"slug":"d{i}","embedding":[{x}, {y}, 0.0, 0.0]}}}}"#
+        ));
+        data.push('\n');
+    }
+    db.load_jsonl(&data, LoadMode::Merge).await.unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+
+    const DEFAULT_Q: &str = r#"
+        query nearest_default($q: Vector(4)) {
+            match { $d: Doc }
+            return { $d.slug as slug }
+            order { nearest($d.embedding, $q) }
+            limit 5
+        }
+    "#;
+    const EXACT_Q: &str = r#"
+        set ann_nprobes = 0;
+        query nearest_exact($q: Vector(4)) {
+            match { $d: Doc }
+            return { $d.slug as slug }
+            order { nearest($d.embedding, $q) }
+            limit 900
+        }
+    "#;
+    let params = vector_param("$q", &[100.0, 1.0, 0.0, 0.0]);
+    let approx = query_main(&db, DEFAULT_Q, "nearest_default", &params)
+        .await
+        .unwrap();
+    assert!(
+        !approx.ranking().unwrap().exhaustive,
+        "default ann_nprobes=20 on 30-partition index must report exhaustive=false"
+    );
+    let exact = query_main(&db, EXACT_Q, "nearest_exact", &params)
+        .await
+        .unwrap();
+    assert!(
+        exact.ranking().unwrap().exhaustive,
+        "ann_nprobes=0 without cap must allow exhaustive recall across all 30 partitions"
+    );
+}

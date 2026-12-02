@@ -252,6 +252,9 @@ pub struct DatasetOptimizeStats {
     /// table committed. All completed links are in the run's publication.
     /// The next run plans any remaining work and checks coverage again.
     pub index_failure: Option<Arc<OmniError>>,
+    /// Layout health telemetry for complete vector indexes on this dataset
+    /// (partition count, target partition count, and degradation reason).
+    pub vector_index_health: Vec<super::VectorIndexHealth>,
 }
 
 impl DatasetOptimizeStats {
@@ -270,6 +273,7 @@ impl DatasetOptimizeStats {
             failure: None,
             source_bytes: None,
             index_failure: None,
+            vector_index_health: Vec::new(),
         }
     }
 
@@ -284,6 +288,7 @@ impl DatasetOptimizeStats {
             failure: None,
             source_bytes: None,
             index_failure: None,
+            vector_index_health: Vec::new(),
         }
     }
 
@@ -298,6 +303,7 @@ impl DatasetOptimizeStats {
             failure: Some(failure),
             source_bytes: None,
             index_failure: None,
+            vector_index_health: Vec::new(),
         }
     }
 
@@ -1650,6 +1656,7 @@ async fn prepare_optimize_table(
         let mut stat =
             DatasetOptimizeStats::planned(task.table_key, &CompactionMetrics::default(), false);
         stat.pending_indexes = index_work.pending;
+        stat.vector_index_health = TableStore::vector_index_health(snapshot.dataset()).await?;
         super::table_ops::append_deferred_full_text_indexes(
             &snapshot,
             &stat.type_key,
@@ -1676,10 +1683,12 @@ async fn prepare_optimize_table(
     let source_bytes = match measure_plan(snapshot.dataset(), &source, will_index, limits).await? {
         Ok(source_bytes) => source_bytes,
         Err(exceeded) => {
-            return Ok(OptimizePreparation::Stat(DatasetOptimizeStats::deferred(
+            let mut stat = DatasetOptimizeStats::deferred(
                 task.table_key,
                 DeferReason::ResourceLimit(exceeded),
-            )));
+            );
+            stat.vector_index_health = TableStore::vector_index_health(snapshot.dataset()).await?;
+            return Ok(OptimizePreparation::Stat(stat));
         }
     };
 
@@ -1987,16 +1996,19 @@ async fn apply_optimize_table_effects(
             &table_key,
         )?),
     };
+    let vector_index_health = TableStore::vector_index_health(tip.dataset()).await?;
     let Some(identity) = tip_identity else {
         let mut stat = DatasetOptimizeStats::planned(table_key, &metrics, false);
         stat.source_bytes = source_bytes;
         stat.pending_indexes = pending_indexes;
+        stat.vector_index_health = vector_index_health;
         return Ok(OptimizeEffectOutcome { stat, effect: None });
     };
     let mut stat = DatasetOptimizeStats::planned(table_key.clone(), &metrics, true);
     stat.source_bytes = source_bytes;
     stat.pending_indexes = pending_indexes;
     stat.index_failure = index_failure;
+    stat.vector_index_health = vector_index_health;
     let state = db.storage().table_state(&full_path, &tip).await?;
     let published_dataset_version = work.expected_version + links;
     let version_metadata = state

@@ -2283,13 +2283,13 @@ impl TableStore {
     /// Computes a stepped-down partition count for retrying vector index builds when
     /// k-means clustering fails.
     fn step_down_partitions(current: usize, err: &str, non_null_rows: usize) -> usize {
+        if current > ENGINE_VECTOR_PARTITIONS_FLAT_CEILING {
+            return ENGINE_VECTOR_PARTITIONS_FLAT_CEILING.min(non_null_rows.max(1));
+        }
         if let Some(suggested) = Self::parse_suggested_partitions(err) {
             if suggested < current && suggested >= 1 {
                 return suggested.min(non_null_rows.max(1));
             }
-        }
-        if current > ENGINE_VECTOR_PARTITIONS_FLAT_CEILING {
-            return ENGINE_VECTOR_PARTITIONS_FLAT_CEILING.min(non_null_rows.max(1));
         }
         (current / 2).max(1)
     }
@@ -3481,29 +3481,94 @@ impl TableStore {
             };
             return Ok(Self::target_vector_partitions(non_null));
         }
-        fn first_num_partitions(value: &serde_json::Value) -> Option<u64> {
-            match value {
-                serde_json::Value::Object(map) => map
-                    .get("num_partitions")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| map.values().find_map(first_num_partitions)),
-                serde_json::Value::Array(items) => items.iter().find_map(first_num_partitions),
-                _ => None,
-            }
-        }
-        let stats = ds.index_statistics(name).await.map_err(|error| {
-            OmniError::storage_context(format!("index statistics of '{name}'"), error)
-        })?;
-        serde_json::from_str::<serde_json::Value>(&stats)
-            .ok()
-            .and_then(|stats| first_num_partitions(&stats))
-            .filter(|partitions| *partitions >= 1)
-            .and_then(|partitions| usize::try_from(partitions).ok())
+        use lance::index::DatasetIndexInternalExt;
+
+        let field_id = segments
+            .first()
+            .and_then(|seg| seg.fields.first())
+            .copied()
             .ok_or_else(|| {
                 OmniError::manifest_internal(format!(
-                    "the statistics of vector index '{name}' name no partition count"
+                    "the vector index '{name}' names no indexed field"
+                ))
+            })?;
+        let field_path = ds
+            .schema()
+            .field_path(field_id)
+            .map_err(OmniError::storage)?;
+        let logical = ds
+            .open_logical_vector_index(&field_path, name)
+            .await
+            .map_err(|error| {
+                OmniError::storage_context(format!("open vector index '{name}'"), error)
+            })?;
+        let ivf = logical.as_ivf().map_err(|error| {
+            OmniError::storage_context(format!("open IVF view of vector index '{name}'"), error)
+        })?;
+        ivf.num_partitions_per_segment()
+            .into_iter()
+            .next()
+            .map(|(_, count)| count)
+            .filter(|partitions| *partitions >= 1)
+            .ok_or_else(|| {
+                OmniError::manifest_internal(format!(
+                    "the IVF model of vector index '{name}' names no partition count"
                 ))
             })
+    }
+
+    /// Layout health telemetry for every complete vector index on `ds` (issue #486).
+    ///
+    /// Reads IVF partition counts side-effect-free (without `index_statistics`
+    /// auto-migration) so planning and monitoring never mutate storage.
+    pub(crate) async fn vector_index_health(
+        ds: &Dataset,
+    ) -> Result<Vec<crate::db::omnigraph::VectorIndexHealth>> {
+        let indices = ds.load_indices().await.map_err(OmniError::storage)?;
+        let mut by_name = std::collections::BTreeMap::<String, Vec<&IndexMetadata>>::new();
+        for index in indices.iter().filter(|index| Self::can_fold_index(index)) {
+            by_name.entry(index.name.clone()).or_default().push(index);
+        }
+        let current = crate::dataset_index::current_fragments(ds);
+        let mut health = Vec::new();
+        for (name, segments) in by_name {
+            if !Self::index_is_vector(segments[0]) {
+                continue;
+            }
+            let coverage =
+                crate::dataset_index::SegmentCoverage::of(segments.iter().copied(), &current);
+            if !coverage.known || !coverage.covers_every(&current) {
+                continue;
+            }
+            let Some(property) = segments
+                .first()
+                .and_then(|seg| seg.fields.first())
+                .and_then(|id| ds.schema().field_by_id(*id))
+                .map(|field| field.name.clone())
+            else {
+                continue;
+            };
+            let num_partitions = Self::vector_partition_count(ds, &name, &segments).await?;
+            let non_null_rows = Self::non_null_vector_count(ds, &property).await?;
+            let target_partitions = Self::target_vector_partitions(non_null_rows);
+            let degenerate = Self::is_degenerate_vector_index(num_partitions, non_null_rows);
+            let reason = degenerate.then(|| {
+                format!(
+                    "vector index has {num_partitions} IVF partition(s) for {non_null_rows} \
+                     row(s) (target {target_partitions}); run optimize to rebuild"
+                )
+            });
+            health.push(crate::db::omnigraph::VectorIndexHealth {
+                property,
+                index_name: name,
+                num_partitions,
+                target_partitions,
+                non_null_rows,
+                degenerate,
+                reason,
+            });
+        }
+        Ok(health)
     }
 
     async fn foldable_index_lag(ds: &Dataset) -> Result<Vec<IndexLag>> {
@@ -3533,16 +3598,6 @@ impl TableStore {
                     continue;
                 }
                 if segments.len() <= 1 {
-                    // If the index was already created or folded at the current dataset version,
-                    // its partition count is already the converged layout for this dataset state.
-                    // Flagging it again on unchanged tables causes repeated rebuild loops (e.g.
-                    // when duplicate vectors legitimately stepped down partitions).
-                    if segments
-                        .iter()
-                        .all(|s| s.dataset_version == ds.version().version)
-                    {
-                        continue;
-                    }
                     // Check whether this complete vector index has a degenerate
                     // partition count (e.g. 1 IVF partition over many rows).
                     let partitions = Self::vector_partition_count(ds, &name, &segments).await?;
@@ -9738,7 +9793,7 @@ mod tests {
         let lance_err = "Cannot create 257 IVF partitions: k-means could only form 1 non-empty clusters from 66049 training vectors. The dataset is likely too small or has too many (near-)duplicate vectors for this many partitions. Reduce num_partitions to <= 1 or provide more diverse data.";
         assert!(TableStore::is_kmeans_cluster_failure(lance_err));
         assert_eq!(TableStore::parse_suggested_partitions(lance_err), Some(1));
-        assert_eq!(TableStore::step_down_partitions(257, lance_err, 66049), 1);
+        assert_eq!(TableStore::step_down_partitions(257, lance_err, 66049), 256);
 
         let general_err =
             "Cannot create 500 IVF partitions: k-means could only form 256 non-empty clusters";

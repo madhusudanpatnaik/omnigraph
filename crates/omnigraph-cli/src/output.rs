@@ -48,26 +48,32 @@ pub(crate) fn write_optimize(
                 "reason": artifact_reason,
                 "error": artifact_error,
             },
-            "datasets": stats.iter().map(|s| serde_json::json!({
-                "type_key": s.type_key,
-                "outcome": s.outcome.as_str(),
-                "reason": s.reason(),
-                "fragments_removed": s.fragments_removed,
-                "fragments_added": s.fragments_added,
-                "committed": s.committed(),
-                "duration_ms": s.duration.as_millis() as u64,
-                // A failed table's error, or, under the reason
-                // `index_failed`, the index failure of an optimized one.
-                "error": s
-                    .failure
-                    .as_ref()
-                    .or(s.index_failure.as_ref())
-                    .map(|error| error.to_string()),
-                "pending_indexes": s.pending_indexes.iter().map(|p| serde_json::json!({
-                    "property": p.property,
-                    "reason": p.reason,
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
+            "datasets": stats.iter().map(|s| {
+                let mut obj = serde_json::json!({
+                    "type_key": s.type_key,
+                    "outcome": s.outcome.as_str(),
+                    "reason": s.reason(),
+                    "fragments_removed": s.fragments_removed,
+                    "fragments_added": s.fragments_added,
+                    "committed": s.committed(),
+                    "duration_ms": s.duration.as_millis() as u64,
+                    // A failed table's error, or, under the reason
+                    // `index_failed`, the index failure of an optimized one.
+                    "error": s
+                        .failure
+                        .as_ref()
+                        .or(s.index_failure.as_ref())
+                        .map(|error| error.to_string()),
+                    "pending_indexes": s.pending_indexes.iter().map(|p| serde_json::json!({
+                        "property": p.property,
+                        "reason": p.reason,
+                    })).collect::<Vec<_>>(),
+                });
+                if !s.vector_index_health.is_empty() {
+                    obj["vector_index_health"] = serde_json::json!(s.vector_index_health);
+                }
+                obj
+            }).collect::<Vec<_>>(),
         });
         write_json(&value, stdout)?;
     } else {
@@ -106,6 +112,20 @@ pub(crate) fn write_optimize(
                     "    ↳ index pending on property '{}': {}",
                     p.property, p.reason
                 )?;
+            }
+            for h in &s.vector_index_health {
+                if let Some(reason) = &h.reason {
+                    writeln!(
+                        stdout,
+                        "    ↳ vector index '{}' on '{}' layout degraded ({} partitions, target {} for {} rows): {}",
+                        h.index_name,
+                        h.property,
+                        h.num_partitions,
+                        h.target_partitions,
+                        h.non_null_rows,
+                        reason
+                    )?;
+                }
             }
         }
         if let Some(commit) = &report.graph_commit_id {
@@ -2037,7 +2057,7 @@ mod tests {
     async fn maintenance_optimize_reports_preserve_all_result_fields() {
         use omnigraph::db::{
             ArtifactRefresh, ArtifactSkip, ConfigurationClear, DeferReason, Omnigraph,
-            PendingIndex, TableOptimizeOutcome,
+            PendingIndex, TableOptimizeOutcome, VectorIndexHealth,
         };
         // These engine result types are non_exhaustive. Obtain one valid value
         // from a tiny graph, then set its public presentation fields; no engine
@@ -2093,6 +2113,15 @@ mod tests {
             "index build lost",
         )));
         let index_failure = unindexed.index_failure.as_ref().unwrap().to_string();
+        compacted.vector_index_health = vec![VectorIndexHealth {
+            property: "embedding".into(),
+            index_name: "idx_person_embedding".into(),
+            num_partitions: 1,
+            target_partitions: 16,
+            non_null_rows: 512,
+            degenerate: true,
+            reason: Some("1 partition for 512 rows".into()),
+        }];
         report.datasets = vec![compacted, unindexed, noop, failed, deferred];
         report.input_commit = Some("hb1.parent".into());
         report.graph_commit_id = Some("hb1.child".into());
@@ -2106,6 +2135,7 @@ mod tests {
                     "optimize graph — 5 datasets\n",
                     "  node type 'Person'                       frags 3 → 1 ✓\n",
                     "    ↳ index pending on property 'embedding': no trainable vectors\n",
+                    "    ↳ vector index 'idx_person_embedding' on 'embedding' layout degraded (1 partitions, target 16 for 512 rows): 1 partition for 512 rows\n",
                     "  node type 'Wombat'                       frags 3 → 1 ✓\n",
                     "    ↳ index maintenance incomplete: {index_failure}\n",
                     "  node type 'Yak'                          no-op\n",
@@ -2127,7 +2157,7 @@ mod tests {
                 "configuration_clear":{"outcome":"unknown","error":"timed out"},
                 "artifact":{"outcome":"skipped","reason":"no_edge_types","error":null},
                 "datasets":[
-                    {"type_key":"node:Person","outcome":"optimized","reason":null,"fragments_removed":3,"fragments_added":1,"committed":true,"duration_ms":12,"error":null,"pending_indexes":[{"property":"embedding","reason":"no trainable vectors"}]},
+                    {"type_key":"node:Person","outcome":"optimized","reason":null,"fragments_removed":3,"fragments_added":1,"committed":true,"duration_ms":12,"error":null,"pending_indexes":[{"property":"embedding","reason":"no trainable vectors"}],"vector_index_health":[{"property":"embedding","index_name":"idx_person_embedding","num_partitions":1,"target_partitions":16,"non_null_rows":512,"degenerate":true,"reason":"1 partition for 512 rows"}]},
                     {"type_key":"node:Wombat","outcome":"optimized","reason":"index_failed","fragments_removed":3,"fragments_added":1,"committed":true,"duration_ms":12,"error":index_failure,"pending_indexes":[]},
                     {"type_key":"node:Yak","outcome":"unchanged","reason":null,"fragments_removed":0,"fragments_added":0,"committed":false,"duration_ms":3,"error":null,"pending_indexes":[]},
                     {"type_key":"node:Xerus","outcome":"failed","reason":null,"fragments_removed":0,"fragments_added":0,"committed":false,"duration_ms":5,"error":failure,"pending_indexes":[]},

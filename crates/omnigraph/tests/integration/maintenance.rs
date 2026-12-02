@@ -6503,6 +6503,160 @@ async fn duplicate_vectors_fallback_and_no_loop_issue_485_issue_486() {
     );
 }
 
+#[tokio::test]
+async fn hierarchical_fallback_66049_duplicate_vectors_converges_without_rebuild_loop_issue_485() {
+    const SCHEMA: &str = "node Doc {\n    slug: String @key\n    v: Vector(4) @index\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap(),
+    );
+
+    // 66,049 identical vectors -> target_vector_partitions(66_049) = 257 > 256,
+    // which triggers Lance's hierarchical k-means failure and steps down to 256.
+    let total_rows = 66_049usize;
+    let batch_size = 8_192usize;
+    let mut offset = 0usize;
+    while offset < total_rows {
+        let len = (total_rows - offset).min(batch_size);
+        let mut data = String::with_capacity(len * 48);
+        for i in offset..offset + len {
+            data.push_str(&format!(
+                r#"{{"type":"Doc","data":{{"slug":"s{i}","v":[1.0,1.0,1.0,1.0]}}}}"#
+            ));
+            data.push('\n');
+        }
+        db.load_jsonl(&data, LoadMode::Append).await.unwrap();
+        offset += len;
+    }
+
+    let outcome1 = db
+        .optimize_as(None, OptimizeRequest::default())
+        .await
+        .unwrap();
+    let doc1 = outcome1
+        .datasets
+        .iter()
+        .find(|d| d.type_key == "node:Doc")
+        .unwrap();
+    assert!(
+        doc1.committed(),
+        "initial optimize must build fallback index"
+    );
+    assert_eq!(doc1.vector_index_health.len(), 1);
+    assert_eq!(doc1.vector_index_health[0].num_partitions, 256);
+    assert!(!doc1.vector_index_health[0].degenerate);
+
+    // Two subsequent optimize runs must not rebuild or publish.
+    for run in [2, 3] {
+        let outcome = db
+            .optimize_as(None, OptimizeRequest::default())
+            .await
+            .unwrap();
+        let doc = outcome
+            .datasets
+            .iter()
+            .find(|d| d.type_key == "node:Doc")
+            .unwrap();
+        assert!(
+            !doc.committed(),
+            "optimize run {run} must NOT rebuild converged 256-partition fallback index"
+        );
+        assert_eq!(doc.vector_index_health[0].num_partitions, 256);
+        assert!(!doc.vector_index_health[0].degenerate);
+    }
+}
+
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn vector_index_health_surfaces_mono_partition_and_after_rebuild_issue_486() {
+    use lance::index::DatasetIndexExt;
+    use lance::index::vector::VectorIndexParams;
+    use lance_index::IndexType;
+    use lance_linalg::distance::MetricType;
+
+    const SCHEMA: &str = "node Doc {\n    slug: String @key\n    v: Vector(4) @index\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri, SCHEMA).await.unwrap());
+
+    let mut data = String::new();
+    for i in 0..400 {
+        let x = (i as f32) * 0.1;
+        data.push_str(&format!(
+            r#"{{"type":"Doc","data":{{"slug":"d{i}","v":[{x}, 0.0, 0.0, 0.0]}}}}"#
+        ));
+        data.push('\n');
+    }
+    db.load_jsonl(&data, LoadMode::Merge).await.unwrap();
+
+    // Simulate a legacy mono-partition (1 partition) vector index on the 400-row table.
+    helpers::forge_linear_head_from_pin(&db, "main", "node:Doc", 0).await;
+    let table_path = db
+        .snapshot_of(ReadTarget::branch("main"))
+        .await
+        .unwrap()
+        .dataset("node:Doc")
+        .unwrap()
+        .dataset_path
+        .clone();
+    let table_uri = format!("{}/{}", uri.trim_end_matches('/'), table_path);
+    // forbidden-api-allow: test builds a legacy mono-partition vector index directly on Lance.
+    let mut ds = Dataset::open(&table_uri).await.unwrap();
+    let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+    ds.create_index(
+        &["v"],
+        IndexType::Vector,
+        Some("v_idx".into()),
+        &params,
+        true,
+    )
+    .await
+    .unwrap();
+    db.failpoint_publish_table_head_without_index_rebuild_for_test("main", "node:Doc", None)
+        .await
+        .unwrap();
+
+    // Optimize with a 0-row index ceiling defers the rebuild and must still surface
+    // the degenerate mono-partition layout in vector_index_health.
+    let mut req = OptimizeRequest::default();
+    req.limits.table = omnigraph::db::TableCeilings::default().with_index_rows(0);
+    let deferred = db.optimize_as(None, req).await.unwrap();
+    let doc_deferred = deferred
+        .datasets
+        .iter()
+        .find(|d| d.type_key == "node:Doc")
+        .unwrap();
+    assert!(!doc_deferred.committed());
+    assert_eq!(doc_deferred.vector_index_health.len(), 1);
+    let h_before = &doc_deferred.vector_index_health[0];
+    assert_eq!(h_before.property, "v");
+    assert_eq!(h_before.num_partitions, 1);
+    assert_eq!(h_before.target_partitions, 20);
+    assert_eq!(h_before.non_null_rows, 400);
+    assert!(h_before.degenerate);
+    assert!(h_before.reason.is_some());
+
+    // Normal optimize rebuilds the degenerate index to 20 partitions and clears degradation.
+    let rebuilt = db
+        .optimize_as(None, OptimizeRequest::default())
+        .await
+        .unwrap();
+    let doc_rebuilt = rebuilt
+        .datasets
+        .iter()
+        .find(|d| d.type_key == "node:Doc")
+        .unwrap();
+    assert!(doc_rebuilt.committed());
+    assert_eq!(doc_rebuilt.vector_index_health.len(), 1);
+    let h_after = &doc_rebuilt.vector_index_health[0];
+    assert_eq!(h_after.num_partitions, 20);
+    assert_eq!(h_after.target_partitions, 20);
+    assert!(!h_after.degenerate);
+    assert!(h_after.reason.is_none());
+}
+
 /// Issue 1252: the sweep sends a table's freed files as one delete stream,
 /// which S3 answers as one `DeleteObjects` request per 1,000 objects, and
 /// sends no HEAD for a file whose size its listing gave. The published

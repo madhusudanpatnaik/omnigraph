@@ -1308,6 +1308,21 @@ pub struct PendingIndex {
     pub reason: String,
 }
 
+/// Layout health telemetry for a vector index on a table (issue #486).
+///
+/// Surfaces the physical IVF partition count, target partition count, and any
+/// degradation reason separately from fragment coverage (`pending_indexes`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VectorIndexHealth {
+    pub property: String,
+    pub index_name: String,
+    pub num_partitions: usize,
+    pub target_partitions: usize,
+    pub non_null_rows: usize,
+    pub degenerate: bool,
+    pub reason: Option<String>,
+}
+
 pub(super) async fn build_indices_on_dataset(
     db: &Omnigraph,
     table_key: &str,

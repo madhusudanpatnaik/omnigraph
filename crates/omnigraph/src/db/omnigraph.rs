@@ -75,7 +75,7 @@ pub(crate) use table_ops::OpenedForMutation;
 pub(crate) use table_ops::Publication;
 pub use table_ops::{
     BuiltIndex, BuiltIndexAction, BuiltIndexKind, FullTextIndexRebuildResult, IndexBuildResult,
-    PendingIndex, RebuiltFullTextIndex,
+    PendingIndex, RebuiltFullTextIndex, VectorIndexHealth,
 };
 
 use super::commit_graph::GraphCommit;
